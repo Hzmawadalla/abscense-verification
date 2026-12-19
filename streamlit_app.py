@@ -143,6 +143,23 @@ def send_tl_link(c, client, mgr, base):
         return False, str(e), issued, None
 
 
+def send_dingtalk_batch(c, client, mgrs, base) -> str:
+    """Send each TL their link over DingTalk, recording every attempt, and describe the batch in one
+    line: sent, failed, links newly issued, and any that had to go out as a work notification."""
+    sent = fail = issued = fallbacks = 0
+    for mgr in mgrs:
+        ok, _, new, channel = send_tl_link(c, client, mgr, base)
+        sent += ok
+        fail += (not ok)
+        issued += new
+        fallbacks += bool(ok and channel == "work_notification" and client.send_mode == "auto")
+    return (f"DingTalk ({client.send_mode}): sent {sent}, failed {fail}."
+            + (f" {issued} TL link(s) were newly issued (the previous link stopped working)."
+               if issued else "")
+            + (f" {fallbacks} went out as a work notification instead of a robot chat."
+               if fallbacks else ""))
+
+
 def send_tl_email(c, mailer, mgr, base, smtp=None):
     """Rotate a link and email it to the TL; record the attempt either way. Pass an open `smtp`
     session to reuse one connection across a batch. The count sent and recorded is always the
@@ -667,19 +684,7 @@ def render_hrbp():
                             "hand.")
         if client and bulk[1].button(f"📨 DingTalk to all TLs with cases to remind "
                                      f"({len(targets['dingtalk'])})", disabled=not dt_armed):
-            sent = fail = issued = 0
-            fallbacks = 0
-            for mgr in targets["dingtalk"]:
-                ok, _, new, channel = send_tl_link(c, client, mgr, base)
-                sent += ok
-                fail += (not ok)
-                issued += new
-                fallbacks += bool(ok and channel == "work_notification" and client.send_mode == "auto")
-            st.success(f"DingTalk ({client.send_mode}): sent {sent}, failed {fail}."
-                       + (f" {issued} TL link(s) were newly issued (the previous link stopped "
-                          "working)." if issued else "")
-                       + (f" {fallbacks} went out as a work notification instead of a robot chat."
-                          if fallbacks else ""))
+            st.success(send_dingtalk_batch(c, client, targets["dingtalk"], base))
         if no_email:
             st.caption(f"⚠️ {len(no_email)} TL with cases to remind have no email on file — use their **Link** "
                        "button to copy and send manually.")
@@ -708,31 +713,59 @@ def render_hrbp():
                 st.warning(f"{st.session_state['links_issued']} TL link(s) in this file were newly "
                            "issued — the previous link for those TLs stopped working.")
 
+        # Send to a hand-picked set: tick TLs in the list, then press this button. Each tick is its
+        # own widget key, so the ticks survive the rerun this button causes; the count in the label
+        # is read from those keys before the rows are drawn.
+        dt_targets = {m["id"]: m for m in targets["dingtalk"]}
+        if client:
+            ticked = {m["id"] for m in overview if st.session_state.get(f"sel{m['id']}")}
+            picked = reminders.selected_dingtalk_targets(overview, targets["dingtalk"], ticked)
+            st.divider()
+            st.write("**Send to selected TLs:** tick the TLs you want in the list below, then press "
+                     "this button. Nothing is sent until you press it.")
+            if st.button(f"📨 Send DingTalk to selected ({len(picked)})", key="dt_send_selected",
+                         disabled=not (dt_armed and picked)):
+                st.success(send_dingtalk_batch(c, client, picked, base))
+                # Clear the ticks so a second press cannot resend to the same TLs by accident. Safe
+                # here: the row checkboxes are drawn further down this run, so their keys are free.
+                for mgr in picked:
+                    st.session_state[f"sel{mgr['id']}"] = False
+            if len(ticked) > len(picked):
+                st.caption(f"ℹ️ {len(ticked) - len(picked)} ticked TL(s) are skipped: they have no "
+                           "case to remind or no DingTalk userid.")
+
         for mgr in overview:
-            cols = st.columns([4, 1, 1, 1, 3])
+            cols = st.columns([0.5, 4, 1, 1, 1, 3])
+            can_send = bool(client) and mgr["id"] in dt_targets
+            cols[0].checkbox(
+                "Select", key=f"sel{mgr['id']}", label_visibility="collapsed",
+                disabled=not can_send,
+                help=("Include this TL in the selected DingTalk send" if can_send else
+                      "Nothing to send: no case to remind, no DingTalk userid, or DingTalk is "
+                      "not configured"))
             email = mgr.get("email") or "— no email —"
             due = reminders.remind_count(mgr)
-            cols[0].write(f"**{mgr['name'] or mgr['crm']}** · {mgr['open_cases']} open "
+            cols[1].write(f"**{mgr['name'] or mgr['crm']}** · {mgr['open_cases']} open "
                           f"({due} to remind) · {email}")
-            if cols[1].button("Link", key=f"gl{mgr['id']}"):
+            if cols[2].button("Link", key=f"gl{mgr['id']}"):
                 tok, new = data.issue_manager_link(c, mgr["id"])
                 st.session_state[f"link{mgr['id']}"] = f"{base}/?t={tok}"
                 if new:
                     st.warning(f"A new link was issued for {mgr['name'] or mgr['crm']} — the "
                                "previous link stopped working.")
             can_email = bool(mailer and mgr.get("email") and due)
-            if cols[2].button("Email", key=f"eml{mgr['id']}", disabled=not can_email):
+            if cols[3].button("Email", key=f"eml{mgr['id']}", disabled=not can_email):
                 ok, err, _ = send_tl_email(c, mailer, reminders.with_remind_count(mgr), base)
                 st.success(f"Emailed {mgr['name']}.") if ok else st.error(f"Failed: {err}")
             # Rotate is the ONLY action that invalidates an existing link — gated by a confirm box.
-            confirm = cols[3].checkbox("↻?", key=f"rotok{mgr['id']}",
+            confirm = cols[4].checkbox("↻?", key=f"rotok{mgr['id']}",
                                        help="Rotate = issue a new link and invalidate the current one")
-            if cols[3].button("Rotate", key=f"rot{mgr['id']}", disabled=not confirm):
+            if cols[4].button("Rotate", key=f"rot{mgr['id']}", disabled=not confirm):
                 tok = data.rotate_manager_link(c, mgr["id"])
                 st.session_state[f"link{mgr['id']}"] = f"{base}/?t={tok}"
                 st.warning(f"Rotated {mgr['name'] or mgr['crm']}'s link — the previous link no longer works.")
             if st.session_state.get(f"link{mgr['id']}"):
-                cols[4].code(st.session_state[f"link{mgr['id']}"], language=None)
+                cols[5].code(st.session_state[f"link{mgr['id']}"], language=None)
 
             # Void a TL's submitted verdicts so they can resubmit on their existing link.
             with st.expander(f"↩︎ Void submitted cases — {mgr['name'] or mgr['crm']}"):

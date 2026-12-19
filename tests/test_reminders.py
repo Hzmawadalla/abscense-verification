@@ -46,6 +46,42 @@ def test_a_tl_without_a_mapping_is_still_a_dingtalk_target_via_the_work_email():
     assert [m["crm"] for m in r.reminder_targets(rows)["dingtalk"]] == ["A", "C"]
 
 
+def _row(crm, remind=1, email=None, dingtalk=None):
+    return {"id": crm, "crm": crm, "name": crm, "email": email, "dingtalk_userid": dingtalk,
+            "open_cases": remind, "remind_cases": remind}
+
+
+def test_only_ticked_tls_that_can_be_sent_to_are_selected():
+    overview = [_row("A", email="a@51talk.com"), _row("B", email="b@51talk.com"),
+                _row("C", email="c@51talk.com"), _row("D", dingtalk="dD")]
+    targets = r.reminder_targets(overview)["dingtalk"]
+    picked = r.selected_dingtalk_targets(overview, targets, {"A", "C"})
+    assert [m["crm"] for m in picked] == ["A", "C"]
+
+
+def test_a_tick_on_a_row_that_cannot_be_sent_to_is_ignored():
+    # no case to remind (0), or no email and no mapping: nowhere to send, so never a recipient
+    overview = [_row("A", email="a@51talk.com"), _row("B", remind=0, email="b@51talk.com"),
+                _row("C")]
+    targets = r.reminder_targets(overview)["dingtalk"]
+    assert [m["crm"] for m in targets] == ["A"]
+    picked = r.selected_dingtalk_targets(overview, targets, {"A", "B", "C"})
+    assert [m["crm"] for m in picked] == ["A"]
+
+
+def test_nothing_ticked_selects_nobody():
+    overview = [_row("A", email="a@51talk.com")]
+    targets = r.reminder_targets(overview)["dingtalk"]
+    assert r.selected_dingtalk_targets(overview, targets, set()) == []
+
+
+def test_selected_rows_carry_the_reminder_count():
+    overview = [_row("A", email="a@51talk.com", remind=2)]
+    targets = r.reminder_targets(overview)["dingtalk"]
+    picked = r.selected_dingtalk_targets(overview, targets, {"A"})
+    assert picked[0]["open_cases"] == 2
+
+
 def test_target_rows_carry_the_reminder_count_not_the_open_count():
     t = r.reminder_targets(OVERVIEW)
     assert {m["crm"]: m["open_cases"] for m in t["links"]} == {"A": 1, "C": 1, "E": 4}

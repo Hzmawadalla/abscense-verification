@@ -20,6 +20,18 @@ def with_remind_count(mgr) -> dict:
     return {**mgr, "open_cases": remind_count(mgr)}
 
 
+def selected_dingtalk_targets(overview, targets, ticked_ids) -> list:
+    """The rows a hand-picked DingTalk send goes to: TLs that are both ticked on the page and a real
+    DingTalk target (a resolvable userid and at least one case to remind), in page order.
+
+    `overview` is the full list drawn on the page and `targets` is reminder_targets()['dingtalk'], so
+    a tick on a row that has nowhere to go is ignored instead of producing an empty message. Rows
+    are the with_remind_count copies from `targets`, so counts and recipients still agree."""
+    wanted = set(ticked_ids)
+    by_id = {m["id"]: m for m in targets}
+    return [by_id[m["id"]] for m in overview if m["id"] in wanted and m["id"] in by_id]
+
+
 def reminder_targets(overview) -> dict:
     """{'email': rows with an email, 'no_email': rows without one, 'dingtalk': rows with a DingTalk
     userid, 'links': every row to remind} — each row a with_remind_count copy, only TLs with at
