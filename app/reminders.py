@@ -5,6 +5,7 @@ only — open cases minus those a period close left open (data.CASE_PERIOD_CLOSE
 the per-TL Email button, the links download and the button labels take their counts and
 recipients from here, so the page never promises a reminder that won't go out.
 """
+from app.dingtalk import resolve_userid
 
 
 def remind_count(mgr) -> int:
@@ -22,9 +23,13 @@ def with_remind_count(mgr) -> dict:
 def reminder_targets(overview) -> dict:
     """{'email': rows with an email, 'no_email': rows without one, 'dingtalk': rows with a DingTalk
     userid, 'links': every row to remind} — each row a with_remind_count copy, only TLs with at
-    least one case to remind. Same rule for every list, so counts and recipients agree."""
+    least one case to remind. Same rule for every list, so counts and recipients agree.
+
+    A DingTalk userid is the explicit config/tl_dingtalk.json mapping, or (FALLBACK) one derived
+    from the TL's work email (dingtalk.resolve_userid), so a TL who was never mapped is still
+    reached. Sending uses the same resolution, so a row listed here has somewhere to go."""
     due = [with_remind_count(m) for m in overview if remind_count(m)]
     return {"email": [m for m in due if m.get("email")],
             "no_email": [m for m in due if not m.get("email")],
-            "dingtalk": [m for m in due if m.get("dingtalk_userid")],
+            "dingtalk": [m for m in due if resolve_userid(m)[0]],
             "links": due}

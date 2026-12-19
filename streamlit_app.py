@@ -16,7 +16,8 @@ import os
 import streamlit as st
 
 from app import data, export_gate, ingest_flow, reminders, tl_links
-from app.dingtalk import DingTalkClient
+from app.dingtalk import (DingTalkClient, DingTalkError, resolve_userid,
+                          send_mode_from)
 from app.mailer import SMTPMailer
 from app.report import build_links_workbook, reconcile
 from app.attachments import (EXPORT_EXPIRES_IN, evidence_columns, filter_by_crm,
@@ -85,7 +86,15 @@ def dingtalk_client():
     ag = st.secrets.get("DINGTALK_AGENT_ID", os.environ.get("DINGTALK_AGENT_ID"))
     if not (ak and sk and ag):
         return None
-    return DingTalkClient(ak, sk, ag)
+    # Which DingTalk pipe carries a TL link: "robot" (default, a 1:1 chat from the app's robot),
+    # "work_notification" (the old 工作通知 tab) or "auto" (robot, falling back to 工作通知).
+    try:
+        mode = send_mode_from(st.secrets.get("DINGTALK_SEND_MODE")
+                              or os.environ.get("DINGTALK_SEND_MODE"))
+    except ValueError as e:
+        st.warning(f"{e} Sending as a 1:1 robot chat; fix DINGTALK_SEND_MODE to choose the path.")
+        mode = "robot"
+    return DingTalkClient(ak, sk, ag, send_mode=mode)
 
 
 def storage_client():
@@ -110,18 +119,28 @@ def mailer_client():
 
 def send_tl_link(c, client, mgr, base):
     """Rotate a link and DM it to the TL over DingTalk; record the attempt either way. The count
-    sent and recorded is always the reminder count (app.reminders), whatever row is passed."""
+    sent and recorded is always the reminder count (app.reminders), whatever row is passed.
+
+    The userid is the TL's config/tl_dingtalk.json entry, or (FALLBACK) one derived from their work
+    email, so an unmapped TL is still reached. A userid DingTalk rejects comes back in the send's
+    invalidStaffIdList and is recorded here as a failed notification naming it. Returns
+    (ok, error, link_issued, channel)."""
     mgr = reminders.with_remind_count(mgr)
     token, issued = data.issue_manager_link(c, mgr["id"])
     link = f"{base}/?t={token}"
+    userid, _source = resolve_userid(mgr)
     try:
-        resp = client.send_link(mgr["dingtalk_userid"], mgr["name"], link, mgr["open_cases"])
+        if not userid:
+            raise DingTalkError("no DingTalk userid: no config/tl_dingtalk.json entry and no "
+                                "51talk.com work email to derive one from")
+        resp = client.send_link(userid, mgr["name"], link, mgr["open_cases"])
+        provider_id = resp.get("provider_message_id") or resp.get("task_id")
         data.record_notification(c, mgr["id"], "dingtalk", mgr["open_cases"], "sent",
-                                 provider_message_id=str(resp.get("task_id")))
-        return True, None, issued
+                                 provider_message_id=str(provider_id) if provider_id else None)
+        return True, None, issued, resp.get("channel")
     except Exception as e:  # noqa: BLE001 — surface any dispatch failure, never silently drop
         data.record_notification(c, mgr["id"], "dingtalk", mgr["open_cases"], "failed", error=str(e))
-        return False, str(e), issued
+        return False, str(e), issued, None
 
 
 def send_tl_email(c, mailer, mgr, base, smtp=None):
@@ -640,17 +659,27 @@ def render_hrbp():
         dt_armed = client is not None and bulk[1].checkbox(
             "Enable DingTalk sending", key="dt_armed",
             help="Off by default. Tick this to arm the bulk DingTalk send, then press the button.")
+        derived = [m for m in targets["dingtalk"] if resolve_userid(m)[1] == "derived"]
+        if derived:
+            bulk[1].caption(f"ℹ️ {len(derived)} TL(s) have no entry in config/tl_dingtalk.json. Their "
+                            "link goes to a userid derived from their work email; any that DingTalk "
+                            "doesn't recognise is recorded as failed with the userid, so map it by "
+                            "hand.")
         if client and bulk[1].button(f"📨 DingTalk to all TLs with cases to remind "
                                      f"({len(targets['dingtalk'])})", disabled=not dt_armed):
             sent = fail = issued = 0
+            fallbacks = 0
             for mgr in targets["dingtalk"]:
-                ok, _, new = send_tl_link(c, client, mgr, base)
+                ok, _, new, channel = send_tl_link(c, client, mgr, base)
                 sent += ok
                 fail += (not ok)
                 issued += new
-            st.success(f"DingTalk: sent {sent}, failed {fail}."
+                fallbacks += bool(ok and channel == "work_notification" and client.send_mode == "auto")
+            st.success(f"DingTalk ({client.send_mode}): sent {sent}, failed {fail}."
                        + (f" {issued} TL link(s) were newly issued (the previous link stopped "
-                          "working)." if issued else ""))
+                          "working)." if issued else "")
+                       + (f" {fallbacks} went out as a work notification instead of a robot chat."
+                          if fallbacks else ""))
         if no_email:
             st.caption(f"⚠️ {len(no_email)} TL with cases to remind have no email on file — use their **Link** "
                        "button to copy and send manually.")

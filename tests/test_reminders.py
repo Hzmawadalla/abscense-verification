@@ -37,6 +37,15 @@ def test_only_tls_with_cases_to_remind_are_targets():
     assert [m["crm"] for m in t["dingtalk"]] == ["A", "E"]
 
 
+def test_a_tl_without_a_mapping_is_still_a_dingtalk_target_via_the_work_email():
+    # FALLBACK: 51Talk userids are the work email's local part, so an unmapped TL with a company
+    # address still has somewhere to go; a non-company address is never guessed.
+    rows = [_tl("A", 2, 2, email="a.tl@51talk.com"),
+            _tl("B", 2, 2, email="b@test.invalid"),
+            _tl("C", 2, 2, email="c.tl@51talk.com", dingtalk="mapped")]
+    assert [m["crm"] for m in r.reminder_targets(rows)["dingtalk"]] == ["A", "C"]
+
+
 def test_target_rows_carry_the_reminder_count_not_the_open_count():
     t = r.reminder_targets(OVERVIEW)
     assert {m["crm"]: m["open_cases"] for m in t["links"]} == {"A": 1, "C": 1, "E": 4}
